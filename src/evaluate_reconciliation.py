@@ -83,6 +83,11 @@ def evaluate(results: pd.DataFrame, ground_truth: pd.DataFrame, processing_time_
     total_records = len(invoice_ids)
 
     automatic_matches = 0
+    matched_full = 0
+    partial_records = 0
+    partial_invoice_value = 0.0
+    partial_outstanding_value = 0.0
+    total_value_settled = 0.0
     review = 0
     unmatched = 0
     true_positives = 0
@@ -112,11 +117,21 @@ def evaluate(results: pd.DataFrame, ground_truth: pd.DataFrame, processing_time_
             status = str(pred["status"]).upper()
             predicted_payment = None if _is_missing(pred["payment_id"]) else str(pred["payment_id"])
 
-        if status == "MATCHED":
+        if status in {"MATCHED", "PARTIAL"}:
             automatic_matches += 1
+            is_partial = status == "PARTIAL"
+            if is_partial:
+                partial_records += 1
+                partial_invoice_value += invoice_value
+                outstanding = _safe_float(pred.get("amount_difference")) if invoice_id in predictions.index else 0.0
+                partial_outstanding_value += max(0.0, outstanding)
+            else:
+                matched_full += 1
             if predicted_payment in valid_payments:
                 true_positives += 1
                 total_value_reconciled += invoice_value
+                if invoice_id in predictions.index:
+                    total_value_settled += _safe_float(pred.get("payment_amount"))
             else:
                 false_positives += 1
                 incorrect_automatic_matches += 1
@@ -164,6 +179,11 @@ def evaluate(results: pd.DataFrame, ground_truth: pd.DataFrame, processing_time_
     return {
         "records_processed": total_records,
         "automatic_matches": automatic_matches,
+        "matched_records": matched_full,
+        "partial_records": partial_records,
+        "partial_invoice_value": round(partial_invoice_value, 2),
+        "partial_outstanding_value": round(partial_outstanding_value, 2),
+        "total_value_settled": round(total_value_settled, 2),
         "review_records": review,
         "unmatched_records": unmatched,
         "automatic_match_rate": automatic_match_rate,
@@ -201,7 +221,9 @@ def write_outputs(metrics: dict[str, Any], output_dir: Path) -> None:
 def print_summary(metrics: dict[str, Any]) -> None:
     print("\n## RECONCILIATION BENCHMARK\n")
     print(f"Records processed: {metrics['records_processed']}")
-    print(f"Automatic matches: {metrics['automatic_matches']}")
+    print(f"Identified (matched + partial): {metrics['automatic_matches']}")
+    print(f"Matched (paid in full): {metrics.get('matched_records', 0)}")
+    print(f"Partial (identified, balance outstanding): {metrics.get('partial_records', 0)}")
     print(f"Review: {metrics['review_records']}")
     print(f"Unmatched: {metrics['unmatched_records']}")
     print(f"Match rate: {metrics['automatic_match_rate']:.1%}")
@@ -218,6 +240,9 @@ def print_summary(metrics: dict[str, Any]) -> None:
     currency = "USD"
     print(f"Total invoice value: {currency} {metrics['total_invoice_value']:,.2f}")
     print(f"Successfully reconciled: {currency} {metrics['total_value_reconciled']:,.2f}")
+    print(f"Value settled: {currency} {metrics.get('total_value_settled', 0):,.2f}")
+    print(f"Partial invoice value: {currency} {metrics.get('partial_invoice_value', 0):,.2f}")
+    print(f"Partial outstanding: {currency} {metrics.get('partial_outstanding_value', 0):,.2f}")
     print(f"Exception value: {currency} {metrics['total_value_exceptions']:,.2f}")
     print(f"Processing time: {metrics['processing_time_seconds']:.4f} seconds")
 
