@@ -11,7 +11,7 @@ The project is intentionally designed around a simple principle: **financial dec
 - Batch reconciliation across invoices, payments, and settlements
 - Normalization of customer names, amounts, dates, and references
 - Weighted matching with confidence scoring
-- `MATCHED`, `REVIEW`, and `UNMATCHED` outcomes
+- `MATCHED`, `PARTIAL`, `REVIEW`, and `UNMATCHED` outcomes, where `PARTIAL` means the right payment is identified and a balance is still owed
 - Exception classification for cases that cannot be resolved automatically
 - Human-review workflow with an audit log
 - Cash-position summary using confirmed, pending, unresolved, and expected states
@@ -32,7 +32,7 @@ Deterministic reconciliation + confidence scoring
         +--------------------+
         |                    |
         v                    v
-    MATCHED          REVIEW / UNMATCHED
+MATCHED / PARTIAL   REVIEW / UNMATCHED
         |                    |
         v                    v
 Evaluation          Exception classification
@@ -58,16 +58,35 @@ The final evaluation uses a synthetic dataset generated separately from the deve
 | Invoices | 120 |
 | Payments | 162 |
 | Settlements | 162 |
-| Automatic matches | 77 |
-| Automatic match rate | 64.17% |
+| Identified (matched + partial) | 110 |
+| Matched, paid in full | 104 |
+| Partial, balance outstanding | 6 |
+| Automatic match rate | 91.67% |
 | Precision | 100.00% |
-| Recall | 70.00% |
-| F1 score | 82.35% |
+| Recall | 100.00% |
+| F1 score | 100.00% |
 | False positives | 0 |
-| REVIEW cases | 35 |
+| False negatives | 0 |
+| REVIEW cases | 2 |
 | UNMATCHED cases | 8 |
+| Partial invoice value | $46,532.13 |
+| Partial outstanding | $10,668.42 |
+| Value settled | $710,775.07 |
+
+On the development dataset in `data/raw` (100 invoices) the same engine reports 78 matched and 7 partial, an 85.0% match rate, precision 100.0%, recall 89.5% and F1 94.4%, with USD 4,882.66 outstanding on partial invoices.
 
 The reconciliation strategy favors precision. When the available evidence is not strong enough for an automatic match, the record is routed to `REVIEW` or `UNMATCHED` instead of forcing a decision.
+
+### What the three outcomes mean
+
+| Status | Meaning |
+| --- | --- |
+| `MATCHED` | The payment is identified and settles the invoice in full, to the cent. |
+| `PARTIAL` | The payment is identified, but the amount received does not cover the invoice. The unpaid balance is carried in `amount_difference` and in the reason text, and it is reported as outstanding money rather than as an exception. |
+| `UNMATCHED` | No payment can be attributed to the invoice, or a payment has no invoice. |
+| `REVIEW` | The best available pair is not strong enough to claim. A human decides. |
+
+Precision and recall are measured on identification, so `MATCHED` and `PARTIAL` both count as a correct identification, and a `PARTIAL` is not treated as a failure.
 
 For the full methodology and results, see `evaluation/FINAL_BENCHMARK.md`. The canonical benchmark artifacts are stored in `evaluation/final_benchmark/`.
 
