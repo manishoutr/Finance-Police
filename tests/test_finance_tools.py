@@ -21,9 +21,11 @@ BASE = Path(__file__).resolve().parents[1]
 def test_reconciliation_summary_uses_stored_metrics():
     result = get_reconciliation_summary(BASE)
     assert result["total_records"] == 100
-    assert result["matched_count"] == 71
-    assert result["review_count"] == 17
-    assert result["unmatched_count"] == 12
+    assert result["identified_count"] == 85
+    assert result["matched_count"] == 78
+    assert result["partial_count"] == 7
+    assert result["review_count"] == 8
+    assert result["unmatched_count"] == 7
     assert result["precision"] == 1.0
 
 
@@ -32,7 +34,7 @@ def test_invoice_details_returns_real_source_records():
     assert result["found"] is True
     assert result["invoice"]["invoice_id"] == "INV-2024-00000"
     assert result["reconciliation"]["status"] == "MATCHED"
-    assert result["matching_signals"]["confidence_score"] == 91.69
+    assert result["matching_signals"]["confidence_score"] == 92.0
 
 
 def test_payment_details_returns_associated_records():
@@ -44,7 +46,7 @@ def test_payment_details_returns_associated_records():
 
 def test_exception_filters_are_deterministic():
     result = get_exceptions("PARTIAL_PAYMENT", "HIGH", BASE)
-    assert result["count"] == 6
+    assert result["count"] == 3
     assert all(x["exception_type"] == "PARTIAL_PAYMENT" for x in result["exceptions"])
 
 
@@ -60,7 +62,7 @@ def test_exception_summary_has_expected_categories():
     categories = {x["exception_type"] for x in result["by_type"]}
     assert "DATE_MISMATCH" in categories
     assert "PARTIAL_PAYMENT" in categories
-    assert result["total_exceptions"] == 66
+    assert result["total_exceptions"] == 40
 
 
 def test_search_transactions_finds_invoice_and_payment_ids():

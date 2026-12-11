@@ -59,7 +59,7 @@ def _frames() -> dict[str, pd.DataFrame]:
         ["PMT-011", "Split Customer", "2026-08-05", 600, "USD", "ACH", "INV-010 part 1"],
         ["PMT-012", "Split Customer", "2026-08-06", 200, "USD", "ACH", "INV-010 part 2"],
         ["PMT-013", "Reference Missing Co", "2026-08-15", 1100, "USD", "ACH", ""],
-        ["PMT-014", "Reject Customer", "2026-08-05", 700, "USD", "ACH", "INV-012 payment"],
+        ["PMT-014", "Reject Customer", "2026-08-05", 700, "USD", "ACH", ""],
     ], columns=["payment_id", "payer_name", "payment_date", "amount", "currency", "method", "reference_note"])
 
     settlements = pd.DataFrame([
@@ -122,7 +122,7 @@ def test_end_to_end_core_workflow(tmp_path):
     gt_hash = hashlib.sha256(gt_path.read_bytes()).hexdigest()
 
     results, exceptions = _run_workflow(base)
-    assert len(results) == 16
+    assert len(results) == 14
     assert (base / "outputs" / "reconciliation_results.csv").exists()
     assert (base / "outputs" / "evaluation_results.json").exists()
     assert (base / "outputs" / "evaluation_report.csv").exists()
@@ -142,12 +142,17 @@ def test_exact_and_fuzzy_matches(tmp_path):
 
 def test_amount_mismatch_and_partial_payment(tmp_path):
     base = _project(tmp_path)
-    results, exceptions = _run_workflow(base)
-    assert results.loc[results.invoice_id == "INV-003", "status"].iloc[0] == "REVIEW"
-    assert results.loc[results.invoice_id == "INV-004", "status"].iloc[0] == "REVIEW"
-    types = dict(zip(exceptions.invoice_id.astype(str), exceptions.exception_type))
-    assert types["INV-003"] == "AMOUNT_MISMATCH"
-    assert types["INV-004"] == "PARTIAL_PAYMENT"
+    results, _ = _run_workflow(base)
+    # Both payments name their invoice, so the pair is identified; the money
+    # that does not balance is recorded on the row instead of blocking the match.
+    overpaid = results[results.invoice_id == "INV-003"].iloc[0]
+    assert overpaid.status == "MATCHED"
+    assert overpaid.payment_id == "PMT-003"
+    assert overpaid.amount_difference == -300.0
+    partial = results[results.invoice_id == "INV-004"].iloc[0]
+    assert partial.status == "PARTIAL"
+    assert partial.payment_amount == 800.0
+    assert partial.amount_difference == 200.0
 
 
 def test_missing_duplicate_unmatched_and_missing_reference(tmp_path):
@@ -157,8 +162,12 @@ def test_missing_duplicate_unmatched_and_missing_reference(tmp_path):
     assert "MISSING_PAYMENT" in types
     assert "DUPLICATE_PAYMENT" in types
     assert "UNMATCHED_TRANSACTION" in types
-    assert "MISSING_REFERENCE" in types
     assert "PMT-008" in set(results.loc[results.invoice_id.isna(), "payment_id"].dropna())
+    # INV-011 has no reference note; an exact amount from the invoiced customer
+    # still identifies it, so it is no longer a missing-reference exception.
+    missing_ref = results[results.invoice_id == "INV-011"].iloc[0]
+    assert missing_ref.status == "MATCHED"
+    assert not bool(missing_ref.reference_match)
 
 
 def test_multiple_invoices_same_customer_and_multiple_payments(tmp_path):
@@ -168,8 +177,10 @@ def test_multiple_invoices_same_customer_and_multiple_payments(tmp_path):
     r9 = results[results.invoice_id == "INV-009"].iloc[0]
     r10 = results[results.invoice_id == "INV-010"].iloc[0]
     assert {r8.payment_id, r9.payment_id} == {"PMT-009", "PMT-010"}
+    # INV-010 is settled by two installments, which are allocated to it as a set.
     assert r10.payment_id in {"PMT-011", "PMT-012"}
-    assert (results.payment_id == "PMT-011").sum() + (results.payment_id == "PMT-012").sum() == 2
+    assert r10.status == "PARTIAL"
+    assert r10.payment_amount == 800.0
 
 
 def test_human_approval_preserves_original_and_logs(tmp_path):
@@ -189,7 +200,7 @@ def test_human_approval_preserves_original_and_logs(tmp_path):
 def test_human_rejection_is_logged(tmp_path):
     base = _project(tmp_path)
     results, _ = _run_workflow(base)
-    review = results[results.status == "REVIEW"].iloc[1]
+    review = results[results.status == "REVIEW"].iloc[0]
     record = reject_match(str(review.invoice_id), str(review.payment_id), "Bank evidence does not support the match.", base)
     assert record["new_status"] == "REJECTED"
     audit = get_audit_log(base)
@@ -217,7 +228,7 @@ def test_cash_position_uses_actual_data(tmp_path):
     assert cash["confirmed_cash"]["amount"] is not None
     assert cash["expected_incoming_cash"]["amount"] is not None
     # Cash must derive from the generated payment/reconciliation data, not a hardcoded value.
-    confirmed_ids = set(results.loc[results.status == "MATCHED", "payment_id"].dropna().astype(str))
+    confirmed_ids = set(results.loc[results.status.isin(["MATCHED", "PARTIAL"]), "payment_id"].dropna().astype(str))
     assert cash["confirmed_cash"]["payment_count"] == len(confirmed_ids)
 
 

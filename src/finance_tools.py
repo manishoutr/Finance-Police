@@ -99,7 +99,11 @@ def get_reconciliation_summary(base_dir: Path | str | None = None) -> dict[str, 
     metrics = store.evaluation()
     return {
         "total_records": int(metrics.get("records_processed", 0)),
-        "matched_count": int(metrics.get("automatic_matches", 0)),
+        "identified_count": int(metrics.get("automatic_matches", 0)),
+        "matched_count": int(metrics.get("matched_records", metrics.get("automatic_matches", 0))),
+        "partial_count": int(metrics.get("partial_records", 0)),
+        "partial_invoice_value": float(metrics.get("partial_invoice_value", 0)),
+        "partial_outstanding_value": float(metrics.get("partial_outstanding_value", 0)),
         "review_count": int(metrics.get("review_records", 0)),
         "unmatched_count": int(metrics.get("unmatched_records", 0)),
         "match_rate": float(metrics.get("automatic_match_rate", 0)),

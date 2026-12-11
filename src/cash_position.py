@@ -94,9 +94,10 @@ def calculate_cash_position(base_dir: Path | str | None = None) -> dict[str, Any
     reconciliation["currency"] = reconciliation["payment_currency"].fillna(reconciliation["invoice_currency"]).fillna("UNKNOWN")
 
 
-    # Original MATCHED plus human-approved REVIEW cases are confirmed.
+    # Identified records (paid in full or partially paid) plus human-approved
+    # REVIEW cases hold real incoming money and are confirmed.
     confirmed = reconciliation[
-        (reconciliation["status"].astype(str) == "MATCHED")
+        reconciliation["status"].astype(str).isin(["MATCHED", "PARTIAL"])
         | (reconciliation["operational_status"] == "APPROVED")
     ].copy()
     confirmed = confirmed[confirmed["payment_id"].notna()].drop_duplicates("payment_id")
@@ -116,12 +117,31 @@ def calculate_cash_position(base_dir: Path | str | None = None) -> dict[str, Any
 
     # Invoice-side receivables. Human APPROVED REVIEW cases move into confirmed;
     # everything else that was not originally MATCHED remains unresolved.
-    confirmed_receivables = confirmed[confirmed["invoice_id"].notna()].drop_duplicates("invoice_id")
-    unresolved_receivables = reconciliation[
-        reconciliation["invoice_id"].notna()
-        & (reconciliation["status"].astype(str).isin(["REVIEW", "UNMATCHED"]))
-        & (reconciliation["operational_status"] != "APPROVED")
-    ].copy().drop_duplicates("invoice_id")
+    # Invoices settled in full are confirmed receivables. Identified invoices
+    # with a balance outstanding keep that balance in unresolved receivables, so
+    # partially paid money is never counted twice.
+    full_settled = reconciliation[
+        (reconciliation["status"].astype(str) == "MATCHED")
+        | (reconciliation["operational_status"] == "APPROVED")
+    ].copy()
+    confirmed_receivables = full_settled[full_settled["invoice_id"].notna()].drop_duplicates("invoice_id")
+
+    partial = reconciliation[reconciliation["status"].astype(str) == "PARTIAL"].copy().drop_duplicates("invoice_id")
+    partial["outstanding_amount"] = (
+        pd.to_numeric(partial["invoice_amount"], errors="coerce")
+        - pd.to_numeric(partial["payment_amount"], errors="coerce").fillna(0.0)
+    ).clip(lower=0.0)
+
+    unresolved_receivables = pd.concat([
+        reconciliation[
+            reconciliation["invoice_id"].notna()
+            & (reconciliation["status"].astype(str).isin(["REVIEW", "UNMATCHED"]))
+            & (reconciliation["operational_status"] != "APPROVED")
+        ].copy().drop_duplicates("invoice_id"),
+        partial[["invoice_id", "payment_id", "currency", "payment_amount"]].assign(
+            invoice_amount=partial["outstanding_amount"].to_numpy()
+        ),
+    ], ignore_index=True)
 
     confirmed_cash_by_currency = _money_by_currency(confirmed, "payment_amount", "currency")
     pending_by_currency = _money_by_currency(pending, "payment_amount", "currency")
@@ -151,6 +171,7 @@ def calculate_cash_position(base_dir: Path | str | None = None) -> dict[str, Any
         for _, r in pending_top.iterrows()
     ]
 
+    partial_outstanding_by_currency = _money_by_currency(partial, "outstanding_amount", "currency")
     confirmed_cash_total = round(float(confirmed["payment_amount"].sum()), 2)
     pending_total = round(float(pending["payment_amount"].sum()), 2)
     unmatched_total = round(float(unmatched_incoming["payment_amount"].sum()), 2)
@@ -188,6 +209,13 @@ def calculate_cash_position(base_dir: Path | str | None = None) -> dict[str, Any
             "by_currency": pending_by_currency,
             "payment_count": int(len(pending)),
             "definition": "Payment amounts on REVIEW records still awaiting human approval or rejection.",
+        },
+        "partial_outstanding": {
+            "label": "OUTSTANDING",
+            "amount": _scalar_if_one(partial_outstanding_by_currency),
+            "by_currency": partial_outstanding_by_currency,
+            "invoice_count": int(len(partial)),
+            "definition": "Balance still owed on invoices whose payment is identified but does not settle the invoice.",
         },
         "unmatched_incoming_payments": {
             "label": "UNRESOLVED",
