@@ -95,3 +95,102 @@ def test_unmatched_payment():
     result = reconcile(invoices, payments, settlements)
     row = result[(result.invoice_id.isna()) & (result.payment_id == "PMT-99")].iloc[0]
     assert row.status == "UNMATCHED"
+
+
+def _frames(invoices, payments):
+    settlements = pd.DataFrame([
+        {"settlement_id": f"STL-{p['payment_id']}", "payment_id": p["payment_id"],
+         "settlement_date": p["payment_date"], "gross_amount": p["amount"],
+         "fee": 0.0, "settled_amount": p["amount"], "status": "settled"}
+        for p in payments
+    ])
+    return pd.DataFrame(invoices), pd.DataFrame(payments), settlements
+
+
+def test_reference_anchored_match_survives_late_settlement():
+    invoices, payments, settlements = _frames(
+        [{"invoice_id": "INV-1", "customer_name": "Acme Pvt Ltd", "invoice_date": "2026-08-01",
+          "due_date": "2026-08-31", "amount": 1000.0, "currency": "USD", "description": "Consulting"}],
+        [{"payment_id": "PMT-1", "payer_name": "Acme Pvt Ltd", "payment_date": "2026-10-25",
+          "amount": 1000.0, "currency": "USD", "method": "Wire", "reference_note": "INV-1"}],
+    )
+    row = reconcile(invoices, payments, settlements)
+    row = row[row.invoice_id == "INV-1"].iloc[0]
+    assert row.status == "MATCHED"
+    assert row.reference_match
+
+
+def test_unique_amount_match_without_reference():
+    invoices, payments, settlements = _frames(
+        [{"invoice_id": "INV-1", "customer_name": "Acme Pvt Ltd", "invoice_date": "2026-08-01",
+          "due_date": "2026-08-31", "amount": 1000.0, "currency": "USD", "description": "Consulting"}],
+        [{"payment_id": "PMT-1", "payer_name": "Acme Private Limited", "payment_date": "2026-10-10",
+          "amount": 1000.0, "currency": "USD", "method": "Wire", "reference_note": "payment"}],
+    )
+    row = reconcile(invoices, payments, settlements)
+    row = row[row.invoice_id == "INV-1"].iloc[0]
+    assert row.status == "MATCHED"
+    assert not bool(row.reference_match)
+
+
+def test_installments_settle_one_invoice():
+    invoices, payments, settlements = _frames(
+        [{"invoice_id": "INV-1", "customer_name": "Gamma Ltd", "invoice_date": "2026-08-01",
+          "due_date": "2026-08-31", "amount": 1000.0, "currency": "USD", "description": "Services"}],
+        [
+            {"payment_id": "PMT-1", "payer_name": "Gamma Ltd", "payment_date": "2026-08-05",
+             "amount": 600.0, "currency": "USD", "method": "ACH", "reference_note": ""},
+            {"payment_id": "PMT-2", "payer_name": "Gamma Ltd", "payment_date": "2026-08-06",
+             "amount": 200.0, "currency": "USD", "method": "ACH", "reference_note": ""},
+        ],
+    )
+    result = reconcile(invoices, payments, settlements)
+    row = result[result.invoice_id == "INV-1"].iloc[0]
+    # Identified by the installments, but 200 of the invoice is still owed.
+    assert row.status == "PARTIAL"
+    assert row.payment_amount == 800.0
+    assert row.amount_difference == 200.0
+    assert "installments" in row.reason
+    assert "balance 200.00 outstanding" in row.reason
+    assert result[result.payment_id.isin(["PMT-1", "PMT-2"])].shape[0] == 1
+
+
+def test_review_grade_candidate_cannot_take_a_payment_a_stronger_match_needs():
+    invoices, payments, settlements = _frames(
+        [
+            {"invoice_id": "INV-1", "customer_name": "Other Co", "invoice_date": "2026-08-01",
+             "due_date": "2026-08-31", "amount": 1000.0, "currency": "USD", "description": "Services"},
+            {"invoice_id": "INV-2", "customer_name": "Acme Pvt Ltd", "invoice_date": "2026-08-01",
+             "due_date": "2026-08-31", "amount": 1000.0, "currency": "USD", "description": "Services"},
+        ],
+        [{"payment_id": "PMT-1", "payer_name": "Acme Pvt Ltd", "payment_date": "2026-08-05",
+          "amount": 1000.0, "currency": "USD", "method": "ACH", "reference_note": "INV-2"}],
+    )
+    result = reconcile(invoices, payments, settlements)
+    matched = result[result.status == "MATCHED"]
+    assert list(matched.invoice_id) == ["INV-2"]
+    assert list(matched.payment_id) == ["PMT-1"]
+
+
+def test_short_payment_is_partial_not_matched():
+    invoices, payments, settlements = _frames(
+        [{"invoice_id": "INV-1", "customer_name": "Acme Pvt Ltd", "invoice_date": "2026-08-01",
+          "due_date": "2026-08-31", "amount": 1000.0, "currency": "USD", "description": "Consulting"}],
+        [{"payment_id": "PMT-1", "payer_name": "Acme Pvt Ltd", "payment_date": "2026-08-05",
+          "amount": 750.0, "currency": "USD", "method": "Wire", "reference_note": "INV-1"}],
+    )
+    result = reconcile(invoices, payments, settlements)
+    row = result[result.invoice_id == "INV-1"].iloc[0]
+    assert row.status == "PARTIAL"
+    assert row.amount_difference == 250.0
+
+
+def test_full_payment_stays_matched():
+    invoices, payments, settlements = _frames(
+        [{"invoice_id": "INV-1", "customer_name": "Acme Pvt Ltd", "invoice_date": "2026-08-01",
+          "due_date": "2026-08-31", "amount": 1000.0, "currency": "USD", "description": "Consulting"}],
+        [{"payment_id": "PMT-1", "payer_name": "Acme Pvt Ltd", "payment_date": "2026-08-05",
+          "amount": 1000.0, "currency": "USD", "method": "Wire", "reference_note": "INV-1"}],
+    )
+    result = reconcile(invoices, payments, settlements)
+    assert result[result.invoice_id == "INV-1"].iloc[0].status == "MATCHED"
