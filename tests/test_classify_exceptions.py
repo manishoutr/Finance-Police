@@ -66,3 +66,30 @@ def test_reason_amount_mismatch():
     r = row(payment_amount=1150, amount_difference=-150)
     typ, _, _ = classify_exception(r)
     assert make_reason(r, typ) == "Payment is ₹150.00 higher than invoice amount."
+
+
+def test_identified_partial_is_not_an_exception():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from reconciler import reconcile
+    from classify_exceptions import classify_exceptions
+    import pandas as pd
+
+    invoices = pd.DataFrame([
+        {"invoice_id": "INV-1", "customer_name": "Acme Pvt Ltd", "invoice_date": "2026-08-01",
+         "due_date": "2026-08-31", "amount": 1000.0, "currency": "USD", "description": "Consulting"},
+    ])
+    payments = pd.DataFrame([
+        {"payment_id": "PMT-1", "payer_name": "Acme Pvt Ltd", "payment_date": "2026-08-05",
+         "amount": 700.0, "currency": "USD", "method": "Wire", "reference_note": "INV-1"},
+    ])
+    settlements = pd.DataFrame([
+        {"settlement_id": "STL-1", "payment_id": "PMT-1", "settlement_date": "2026-08-06",
+         "gross_amount": 700.0, "fee": 0.0, "settled_amount": 700.0, "status": "settled"},
+    ])
+    results = reconcile(invoices, payments, settlements)
+    assert results.loc[results.invoice_id == "INV-1", "status"].iloc[0] == "PARTIAL"
+    exceptions = classify_exceptions(results, payments=payments)
+    # The payment is identified; the balance is outstanding money, not an exception.
+    assert "INV-1" not in set(exceptions.invoice_id.dropna().astype(str))
