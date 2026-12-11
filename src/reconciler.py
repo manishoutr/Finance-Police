@@ -8,6 +8,7 @@ weighted signals and deterministic greedy assignment.
 from __future__ import annotations
 
 import argparse
+import itertools
 import logging
 import re
 from pathlib import Path
@@ -24,7 +25,36 @@ except ImportError:  # pragma: no cover
 
 MATCHED_THRESHOLD = 90.0
 REVIEW_THRESHOLD = 70.0
+# An identified invoice is only MATCHED when the money settles it to the cent;
+# otherwise it is PARTIAL: identified, with a balance still outstanding.
+AMOUNT_TOLERANCE = 0.01
 DATE_SOFT_LIMIT_DAYS = 30
+
+# Reference-anchored matching: a payment that names the invoice and comes from
+# the invoiced customer is an identified pair. Amount deviations down to 70% of
+# the invoice (short/partial settlement) and late dates do not undo identity.
+REFERENCE_CUSTOMER_FLOOR = 90.0
+REFERENCE_AMOUNT_FLOOR = 70.0
+REFERENCE_ANCHOR_SCORE = 92.0
+
+# Partial settlements: payments that name the same invoice may settle it
+# together. Allocated amounts must land within this share of the invoice total.
+PARTIAL_SUM_TOLERANCE = 0.01
+PARTIAL_MAX_PAYMENTS = 3
+
+# Unique economic match: an exact amount from the invoiced customer, where no
+# other invoice in the book carries that amount, identifies the pair without a
+# reference. Late settlement or a typo in the name does not undo that.
+UNIQUE_AMOUNT_CUSTOMER_FLOOR = 85.0
+UNIQUE_AMOUNT_TOLERANCE = 0.005
+
+# Installments without a reference note: payments from the invoiced customer are
+# applied to that customer's open invoices oldest first. At least two payments
+# must fit under the invoice total, and together they must cover this share of
+# it, before the invoice is treated as identified.
+INSTALLMENT_CUSTOMER_FLOOR = 95.0
+INSTALLMENT_LEAD_DAYS = 30
+INSTALLMENT_MIN_SHARE = 0.25
 
 LOGGER = logging.getLogger("reconciler")
 
@@ -133,9 +163,18 @@ def calculate_candidate(invoice: pd.Series, payment: pd.Series) -> dict[str, Any
         + (100.0 if ref_match else 0.0) * 0.05
     )
 
+    # Reference-anchored match: when the payment names this invoice and the
+    # payer is the invoiced customer, the pair is identified. Amount and date
+    # then describe the settlement (short payment, late settlement) rather than
+    # deciding identity, so the pair is not pushed into review by those alone.
+    ref_anchored = bool(ref_match) and cust_sim >= REFERENCE_CUSTOMER_FLOOR
+    if ref_anchored and amount_sim >= REFERENCE_AMOUNT_FLOOR:
+        score = max(score, REFERENCE_ANCHOR_SCORE)
+
     return {
         "invoice_id": invoice["invoice_id"],
         "payment_id": payment["payment_id"],
+        "payment_amount": float(payment["amount_normalized"]),
         "amount_similarity": amount_sim,
         "customer_similarity": cust_sim,
         "description_similarity": desc_sim,
@@ -144,6 +183,7 @@ def calculate_candidate(invoice: pd.Series, payment: pd.Series) -> dict[str, Any
             invoice["due_date_normalized"], payment["payment_date_normalized"]
         ),
         "reference_match": ref_match,
+        "ref_anchored": ref_anchored,
         "confidence_score": round(score, 2),
     }
 
@@ -221,6 +261,37 @@ def prepare_inputs(
     return inv, pay, stl
 
 
+def _partial_settlement(invoice: pd.Series, candidates: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Find payments that settle one invoice together.
+
+    Only payments that name the invoice and come from the invoiced customer are
+    considered, so an allocation cannot pull in an unrelated transaction. The
+    allocated total must land within PARTIAL_SUM_TOLERANCE of the invoice.
+    """
+    invoice_amount = float(invoice["amount_normalized"])
+    if invoice_amount <= 0:
+        return None
+    pool = [
+        c for c in candidates
+        if c["reference_match"]
+        and c["customer_similarity"] >= REFERENCE_CUSTOMER_FLOOR
+        and c["amount_similarity"] < REFERENCE_AMOUNT_FLOOR
+    ]
+    if len(pool) < 2:
+        return None
+    pool = sorted(pool, key=lambda c: (-c["payment_amount"], str(c["payment_id"])))[:6]
+    best: tuple[tuple[float, tuple[str, ...]], list[dict[str, Any]]] | None = None
+    for size in range(2, min(PARTIAL_MAX_PAYMENTS, len(pool)) + 1):
+        for combo in itertools.combinations(pool, size):
+            total = sum(c["payment_amount"] for c in combo)
+            difference = abs(total - invoice_amount)
+            if difference <= invoice_amount * PARTIAL_SUM_TOLERANCE:
+                key = (round(difference, 2), tuple(sorted(str(c["payment_id"]) for c in combo)))
+                if best is None or key < best[0]:
+                    best = (key, list(combo))
+    return best[1] if best else None
+
+
 def reconcile(
     invoices: pd.DataFrame,
     payments: pd.DataFrame,
@@ -230,6 +301,8 @@ def reconcile(
 
     assigned_payments: set[str] = set()
     assigned_by_invoice: dict[str, str] = {}
+    partial_by_invoice: dict[str, list[dict[str, Any]]] = {}
+    installment_by_invoice: dict[str, tuple[list[str], float]] = {}
     rows: list[dict[str, Any]] = []
 
     # Stable sorting makes tie resolution deterministic across runs.
@@ -242,41 +315,222 @@ def reconcile(
         candidates.sort(key=lambda c: (-c["confidence_score"], str(c["payment_id"])))
         candidates_by_invoice[str(invoice["invoice_id"])] = candidates
 
+    # An invoice whose amount is unique in the book, paid to the cent by the
+    # invoiced customer, is identified by amount and payer alone. Date drift and
+    # small name variations are then settlement details, not identity evidence.
+    invoice_amounts = [float(value) for value in inv["amount_normalized"] if not _is_missing(value)]
+    for invoice_id, candidates in candidates_by_invoice.items():
+        invoice_amount = float(
+            inv.loc[inv["invoice_id"].astype(str) == invoice_id, "amount_normalized"].iloc[0]
+        )
+        shared_amounts = sum(
+            1 for other in invoice_amounts
+            if abs(other - invoice_amount) <= invoice_amount * UNIQUE_AMOUNT_TOLERANCE
+        )
+        if shared_amounts != 1:
+            continue
+        for candidate in candidates:
+            if (
+                candidate["amount_similarity"] >= 100.0
+                and candidate["customer_similarity"] >= UNIQUE_AMOUNT_CUSTOMER_FLOOR
+            ):
+                candidate["economic_match"] = True
+                candidate["confidence_score"] = max(
+                    candidate["confidence_score"], REFERENCE_ANCHOR_SCORE
+                )
+        candidates.sort(key=lambda c: (-c["confidence_score"], str(c["payment_id"])))
+
+    # Stage 1: automatic one-to-one matches, strongest pair first. Assigning the
+    # confident pairs before any weaker pair is considered stops a review-grade
+    # candidate from consuming a payment that another invoice matches outright.
+    matched_pairs: list[tuple[float, str, str]] = []
+    for invoice_id, candidates in candidates_by_invoice.items():
+        for candidate in candidates:
+            if classify(candidate["confidence_score"]) == "MATCHED":
+                matched_pairs.append(
+                    (candidate["confidence_score"], invoice_id, str(candidate["payment_id"]))
+                )
+    matched_pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
+    for _, invoice_id, payment_id in matched_pairs:
+        if invoice_id in assigned_by_invoice or payment_id in assigned_payments:
+            continue
+        assigned_by_invoice[invoice_id] = payment_id
+        assigned_payments.add(payment_id)
+
+    # Stage 2: invoices settled by several partial payments. Each payment is
+    # allocated to exactly one invoice and the allocation must add up.
     for _, invoice in inv.iterrows():
         invoice_id = str(invoice["invoice_id"])
-        candidates = candidates_by_invoice[invoice_id]
-        available = [c for c in candidates if str(c["payment_id"]) not in assigned_payments]
+        if invoice_id in assigned_by_invoice:
+            continue
+        allocation = _partial_settlement(invoice, candidates_by_invoice[invoice_id])
+        if not allocation:
+            continue
+        payment_ids = [str(c["payment_id"]) for c in allocation]
+        if any(pid in assigned_payments for pid in payment_ids):
+            continue
+        for pid in payment_ids:
+            assigned_payments.add(pid)
+        assigned_by_invoice[invoice_id] = payment_ids[0]
+        partial_by_invoice[invoice_id] = allocation
 
-        if not available:
+    # Stage 2b: installment allocation for invoices whose payments carry no
+    # reference note. Payments are grouped by payer, then applied to that
+    # payer's open invoices in invoice-date order, earliest money first, so each
+    # transaction is allocated to at most one invoice.
+    open_invoices = [
+        row for _, row in inv.iterrows()
+        if str(row["invoice_id"]) not in assigned_by_invoice
+    ]
+    open_invoices.sort(key=lambda row: (row["invoice_date_normalized"], str(row["invoice_id"])))
+    open_invoices_by_customer: dict[str, int] = {}
+    for row in open_invoices:
+        key = str(row["customer_name_normalized"])
+        open_invoices_by_customer[key] = open_invoices_by_customer.get(key, 0) + 1
+    for invoice in open_invoices:
+        invoice_id = str(invoice["invoice_id"])
+        invoice_amount = float(invoice["amount_normalized"])
+        if invoice_amount <= 0:
+            continue
+        # A payer with more than one open invoice cannot have their money
+        # allocated by amount alone without guessing which invoice it belongs to.
+        if open_invoices_by_customer.get(str(invoice["customer_name_normalized"]), 0) > 1:
+            continue
+        pool = []
+        for _, payment in pay.iterrows():
+            pid = str(payment["payment_id"])
+            if pid in assigned_payments:
+                continue
+            if float(WRatio(str(invoice["customer_name_normalized"]), str(payment["payer_name_normalized"]))) < INSTALLMENT_CUSTOMER_FLOOR:
+                continue
+            payment_amount = float(payment["amount_normalized"])
+            if payment_amount <= 0 or payment_amount > invoice_amount * 1.01:
+                continue
+            payment_date = payment["payment_date_normalized"]
+            if _is_missing(payment_date) or payment_date < invoice["invoice_date_normalized"] - pd.Timedelta(days=INSTALLMENT_LEAD_DAYS):
+                continue
+            pool.append((payment_date, pid, payment_amount))
+        if len(pool) < 2:
+            continue
+        pool.sort(key=lambda item: (item[0], item[1]))
+        allocation = []
+        allocated_total = 0.0
+        for _, pid, payment_amount in pool:
+            if len(allocation) >= PARTIAL_MAX_PAYMENTS:
+                break
+            if allocated_total + payment_amount > invoice_amount * 1.01:
+                continue
+            allocation.append(pid)
+            allocated_total += payment_amount
+        if len(allocation) < 2:
+            continue
+        if allocated_total < invoice_amount * INSTALLMENT_MIN_SHARE:
+            continue
+        for pid in allocation:
+            assigned_payments.add(pid)
+        assigned_by_invoice[invoice_id] = allocation[0]
+        installment_by_invoice[invoice_id] = (allocation, round(allocated_total, 2))
+
+    for _, invoice in inv.iterrows():
+        invoice_id = str(invoice["invoice_id"])
+
+        if invoice_id in installment_by_invoice:
+            payment_ids, allocated_total = installment_by_invoice[invoice_id]
+            settlement_match = stl.loc[stl["payment_id"].astype(str) == payment_ids[0]]
+            settlement_id = settlement_match.iloc[0]["settlement_id"] if not settlement_match.empty else None
             rows.append({
                 "invoice_id": invoice_id,
-                "payment_id": None,
-                "settlement_id": None,
+                "payment_id": payment_ids[0],
+                "settlement_id": settlement_id,
                 "invoice_amount": invoice["amount_normalized"],
-                "payment_amount": None,
-                "amount_difference": None,
-                "customer_similarity": 0.0,
+                "payment_amount": allocated_total,
+                "amount_difference": round(float(invoice["amount_normalized"]) - allocated_total, 2),
+                "customer_similarity": 100.0,
                 "date_difference": None,
                 "reference_match": False,
-                "confidence_score": 0.0,
-                "status": "UNMATCHED",
-                "reason": "No unassigned payment transaction is available for this invoice.",
+                "confidence_score": REFERENCE_ANCHOR_SCORE,
+                "status": "PARTIAL" if float(invoice["amount_normalized"]) - allocated_total > AMOUNT_TOLERANCE else "MATCHED",
+                "reason": (
+                    f"settled by {len(payment_ids)} installments "
+                    f"({', '.join(payment_ids)}) totalling {allocated_total:.2f}; "
+                    f"balance {float(invoice['amount_normalized']) - allocated_total:.2f} outstanding."
+                ),
             })
-            LOGGER.info("%s -> UNMATCHED: no available payment", invoice_id)
+            LOGGER.info("%s -> MATCHED via installments %s", invoice_id, payment_ids)
             continue
 
-        best = available[0]
-        status = classify(best["confidence_score"])
-        payment = pay.loc[pay["payment_id"].astype(str) == str(best["payment_id"])].iloc[0]
-        duplicate = str(best["payment_id"]) in assigned_payments
-        # At this stage duplicate=False because unavailable candidates were removed.
-        if status in {"MATCHED", "REVIEW"}:
-            assigned_payments.add(str(best["payment_id"]))
-            assigned_by_invoice[invoice_id] = str(best["payment_id"])
+        if invoice_id in partial_by_invoice:
+            allocation = partial_by_invoice[invoice_id]
+            allocated_total = round(sum(c["payment_amount"] for c in allocation), 2)
+            payment_ids = [str(c["payment_id"]) for c in allocation]
+            settlement_match = stl.loc[stl["payment_id"].astype(str) == payment_ids[0]]
+            settlement_id = settlement_match.iloc[0]["settlement_id"] if not settlement_match.empty else None
+            rows.append({
+                "invoice_id": invoice_id,
+                "payment_id": payment_ids[0],
+                "settlement_id": settlement_id,
+                "invoice_amount": invoice["amount_normalized"],
+                "payment_amount": allocated_total,
+                "amount_difference": round(float(invoice["amount_normalized"]) - allocated_total, 2),
+                "customer_similarity": round(max(c["customer_similarity"] for c in allocation), 2),
+                "date_difference": max(
+                    (c["date_difference"] for c in allocation if c["date_difference"] is not None),
+                    default=None,
+                ),
+                "reference_match": True,
+                "confidence_score": REFERENCE_ANCHOR_SCORE,
+                "status": "PARTIAL" if float(invoice["amount_normalized"]) - allocated_total > AMOUNT_TOLERANCE else "MATCHED",
+                "reason": (
+                    f"settled by {len(payment_ids)} partial payments "
+                    f"({', '.join(payment_ids)}) totalling {allocated_total:.2f}; "
+                    f"balance {float(invoice['amount_normalized']) - allocated_total:.2f} outstanding."
+                ),
+            })
+            LOGGER.info("%s -> MATCHED via partial settlement %s", invoice_id, payment_ids)
+            continue
 
+        candidates = candidates_by_invoice[invoice_id]
+        if invoice_id in assigned_by_invoice:
+            payment_id = assigned_by_invoice[invoice_id]
+            best = next(
+                c for c in candidates if str(c["payment_id"]) == str(payment_id)
+            )
+            status = "MATCHED"
+        else:
+            available = [c for c in candidates if str(c["payment_id"]) not in assigned_payments]
+
+            if not available:
+                rows.append({
+                    "invoice_id": invoice_id,
+                    "payment_id": None,
+                    "settlement_id": None,
+                    "invoice_amount": invoice["amount_normalized"],
+                    "payment_amount": None,
+                    "amount_difference": None,
+                    "customer_similarity": 0.0,
+                    "date_difference": None,
+                    "reference_match": False,
+                    "confidence_score": 0.0,
+                    "status": "UNMATCHED",
+                    "reason": "No unassigned payment transaction is available for this invoice.",
+                })
+                LOGGER.info("%s -> UNMATCHED: no available payment", invoice_id)
+                continue
+
+            best = available[0]
+            status = classify(best["confidence_score"])
+            # Review-grade pairs still hold their payment so a single transaction
+            # is never proposed for two invoices at once.
+            if status == "REVIEW":
+                assigned_payments.add(str(best["payment_id"]))
+
+        payment = pay.loc[pay["payment_id"].astype(str) == str(best["payment_id"])].iloc[0]
         amount_difference = round(
             float(invoice["amount_normalized"]) - float(payment["amount_normalized"]), 2
         )
+        # Identified but short: the payment is right, the money is not complete.
+        if status == "MATCHED" and amount_difference > AMOUNT_TOLERANCE:
+            status = "PARTIAL"
         settlement_match = stl.loc[stl["payment_id"].astype(str) == str(best["payment_id"])]
         settlement_id = settlement_match.iloc[0]["settlement_id"] if not settlement_match.empty else None
 
@@ -292,7 +546,8 @@ def reconcile(
             "reference_match": best["reference_match"],
             "confidence_score": best["confidence_score"],
             "status": status,
-            "reason": build_reason(best, duplicate=duplicate),
+            "reason": build_reason(best, duplicate=False)
+            + (f" balance {amount_difference:.2f} outstanding." if status == "PARTIAL" else ""),
         }
         rows.append(result)
         LOGGER.info(
