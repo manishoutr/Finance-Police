@@ -53,6 +53,7 @@ st.markdown(
     .hero-title { font-size:31px; font-weight:800; letter-spacing:-.7px; }
     .hero-sub { color:#b9c5d5; margin-top:4px; font-size:14px; }
     .eyebrow { color:#64748b; text-transform:uppercase; letter-spacing:.08em; font-size:11px; font-weight:800; }
+    .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(136px,1fr)); gap:12px; margin-bottom:6px; }
     .kpi { background:var(--panel); border:1px solid var(--line); border-radius:13px; padding:16px; min-height:102px; }
     .kpi-label { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.06em; font-weight:800; }
     .kpi-value { color:var(--ink); font-size:27px; font-weight:800; margin-top:7px; }
@@ -230,14 +231,15 @@ def with_operational_status(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def render_kpis(items: list[tuple[str, str, str | None]]) -> None:
-    cols = st.columns(len(items))
-    for col, (label, value, note) in zip(cols, items):
-        with col:
-            note_html = f'<div class="kpi-note">{note}</div>' if note else ""
-            st.markdown(
-                f'<div class="kpi"><div class="kpi-label">{label}</div><div class="kpi-value">{value}</div>{note_html}</div>',
-                unsafe_allow_html=True,
-            )
+    # A wrapping grid keeps labels readable as the number of cards grows, which
+    # fixed-width Streamlit columns do not.
+    cards = []
+    for label, value, note in items:
+        note_html = f'<div class="kpi-note">{note}</div>' if note else ""
+        cards.append(
+            f'<div class="kpi"><div class="kpi-label">{label}</div><div class="kpi-value">{value}</div>{note_html}</div>'
+        )
+    st.markdown(f'<div class="kpi-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
 
 
 def exception_view(recon: pd.DataFrame, exceptions: pd.DataFrame) -> pd.DataFrame:
@@ -307,7 +309,9 @@ if page == "OVERVIEW":
         ("Precision", f"{metrics.get('precision', 0):.1%}", None),
         ("Recall", f"{metrics.get('recall', 0):.1%}", None),
         ("F1", f"{metrics.get('f1_score', 0):.1%}", None),
-        ("Matched", f"{metrics.get('automatic_matches', 0):,}", None),
+        ("Matched", f"{metrics.get('matched_records', metrics.get('automatic_matches', 0)):,}", "Paid in full"),
+        ("Partial", f"{metrics.get('partial_records', 0):,}", "Balance outstanding"),
+        ("Partial outstanding", money(metrics.get('partial_outstanding_value', 0)), "Still owed"),
         ("Review", f"{metrics.get('review_records', 0):,}", "Human attention"),
         ("Unmatched", f"{metrics.get('unmatched_records', 0):,}", "Invoice-level"),
         ("Exception value", money(metrics.get('total_value_exceptions', 0)), "Current dataset"),
@@ -315,7 +319,8 @@ if page == "OVERVIEW":
     st.markdown("### Control signals")
     left, right = st.columns(2)
     if not recon.empty:
-        status_counts = recon["status"].value_counts().reindex(["MATCHED", "REVIEW", "UNMATCHED"], fill_value=0).reset_index()
+        invoice_recon = recon[recon["invoice_id"].notna()]
+        status_counts = invoice_recon["status"].value_counts().reindex(["MATCHED", "PARTIAL", "REVIEW", "UNMATCHED"], fill_value=0).reset_index()
         status_counts.columns = ["Status", "Count"]
         with left:
             st.plotly_chart(px.bar(status_counts, x="Status", y="Count", text="Count", template="plotly_white", title="Reconciliation status"), use_container_width=True)
@@ -339,7 +344,7 @@ elif page == "RECONCILIATION":
         data = with_customer_name(with_operational_status(recon))
         c1, c2, c3 = st.columns([1, 1, 2])
         with c1:
-            statuses = st.multiselect("Status", ["MATCHED", "REVIEW", "UNMATCHED"], default=["MATCHED", "REVIEW", "UNMATCHED"])
+            statuses = st.multiselect("Status", ["MATCHED", "PARTIAL", "REVIEW", "UNMATCHED"], default=["MATCHED", "PARTIAL", "REVIEW", "UNMATCHED"])
         with c2:
             conf_range = st.slider("Confidence", 0, 100, (0, 100))
         with c3:
@@ -476,11 +481,12 @@ elif page == "CASH POSITION":
         cash = get_cash_position(BASE_DIR)
         render_kpis([
             ("CONFIRMED", cash_money(cash["confirmed_cash"]), "Incoming payments"),
+            ("OUTSTANDING", cash_money(cash["partial_outstanding"]), "Identified, not fully paid"),
             ("PENDING", cash_money(cash["pending_review_payments"]), "Awaiting human decision"),
             ("UNRESOLVED", cash_money(cash["unmatched_incoming_payments"]), "Unmatched incoming"),
             ("EXPECTED", cash_money(cash["expected_incoming_cash"]), "Current invoice dataset"),
         ])
-        chart = pd.DataFrame({"Category":["Confirmed","Pending","Unresolved","Expected"], "Amount":[cash["confirmed_cash"].get("amount") or 0, cash["pending_review_payments"].get("amount") or 0, cash["unmatched_incoming_payments"].get("amount") or 0, cash["expected_incoming_cash"].get("amount") or 0]})
+        chart = pd.DataFrame({"Category":["Confirmed","Outstanding","Pending","Unresolved","Expected"], "Amount":[cash["confirmed_cash"].get("amount") or 0, cash["partial_outstanding"].get("amount") or 0, cash["pending_review_payments"].get("amount") or 0, cash["unmatched_incoming_payments"].get("amount") or 0, cash["expected_incoming_cash"].get("amount") or 0]})
         st.plotly_chart(px.bar(chart, x="Category", y="Amount", text="Amount", template="plotly_white", title="Synthetic cash / receivables view"), use_container_width=True)
         st.markdown("### Largest pending receivables")
         pending = cash.get("largest_pending_receivables", [])
